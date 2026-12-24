@@ -1254,6 +1254,9 @@ namespace DeskGrid
                 _bodyGrid.Visibility = Visibility.Visible;
                 Height = Math.Max(160, _config.Height);
             }
+            // 折叠/展开动画（FillBehavior=HoldEnd）结束后必须清掉 Height 上的动画，
+            // 否则 Height 会一直被动画终值锁定，之后拖右下角手柄只能改宽、改不了高
+            UiFx.StopAnimation(this, HeightProperty);
             UpdateCollapseGlyph();
             _suppressSave = false;
             RefreshTheme();
@@ -1904,6 +1907,11 @@ namespace DeskGrid
         private void OnGripDown(object sender, MouseButtonEventArgs e)
         {
             if (_config.Collapsed || _controller.IsLocked) return;
+            // 防御：若窗口上仍有未清掉的尺寸动画（如折叠/展开动画），先停掉，保证拖拽能真正改到宽高
+            UiFx.StopAnimation(this, WidthProperty);
+            UiFx.StopAnimation(this, HeightProperty);
+            UiFx.StopAnimation(this, LeftProperty);
+            UiFx.StopAnimation(this, TopProperty);
             _resizing = true;
             _preResizeRect = new Rect(Left, Top, Width, Height);
             System.Windows.Point p = GetCursorDip();
