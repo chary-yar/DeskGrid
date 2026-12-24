@@ -19,6 +19,10 @@ namespace DeskGrid
     public class FenceWindow : Window
     {
         private const string MoveFormat = "DeskGrid.InternalMoveItem";
+        // 折叠后胶囊的粗细（横向胶囊的高度 / 竖向胶囊的宽度）
+        internal const double CapsuleSize = 44;
+        // 判断是否贴住工作区边缘的容差（与吸附阈值一致）
+        private const double DockTolerance = SnapHelper.DefaultThreshold;
 
         private readonly AppController _controller;
         public FenceConfig Config { get { return _config; } }
@@ -43,6 +47,17 @@ namespace DeskGrid
         private bool _fadeHiding;
         private Rect _preDragRect;
         private Rect _preResizeRect;
+        private int _preDragEdge;
+        private bool _preDragCollapsed;
+        private DateTime _ignoreMouseClickUntil = DateTime.MinValue;
+        private Grid _normalRoot;
+        private Grid _vertCapsuleRoot;
+        private TextBlock _vertTitleText;
+        private Border _vertAccentPill;
+        private Border _vertCountBadge;
+        private TextBlock _vertCountText;
+        private Button _vertExpandBtn;
+        private System.Windows.Shapes.Path _vertExpandGlyph;
         private System.Windows.Threading.DispatcherTimer _autoScrollTimer;
         private System.Windows.Point _lastDragViewerPoint;
         private readonly Dictionary<string, TextBlock> _cardText = new Dictionary<string, TextBlock>();
@@ -107,10 +122,20 @@ namespace DeskGrid
             ShowInTaskbar = false;
             ShowActivated = false;
             Topmost = config.Topmost;
-            MinWidth = 230;
-            MinHeight = 44;
-            Width = Math.Max(230, config.Width);
-            Height = config.Collapsed ? 44 : Math.Max(160, config.Height);
+            bool startVertical = config.Collapsed && IsVerticalEdge(config.CollapseEdge);
+            MinWidth = startVertical ? CapsuleSize : 230;
+            MinHeight = CapsuleSize;
+            if (startVertical)
+            {
+                // 贴在屏幕左/右侧折叠时，胶囊是竖着的细条（44 宽、保持展开时的高度）
+                Width = CapsuleSize;
+                Height = Math.Max(160, config.Height);
+            }
+            else
+            {
+                Width = Math.Max(230, config.Width);
+                Height = config.Collapsed ? CapsuleSize : Math.Max(160, config.Height);
+            }
             Left = config.Left;
             Top = config.Top;
             FontFamily = new FontFamily("Microsoft YaHei UI");
@@ -326,16 +351,27 @@ namespace DeskGrid
             else if (msg == NativeMethods.WM_ENTERSIZEMOVE)
             {
                 _preDragRect = new Rect(Left, Top, Width, Height);
+                _preDragEdge = _config.CollapseEdge;
+                _preDragCollapsed = _config.Collapsed;
             }
             else if (msg == NativeMethods.WM_EXITSIZEMOVE)
             {
                 _controller.HideSnapGuides();
                 Rect now = new Rect(Left, Top, Width, Height);
+                if (_config.Collapsed) RefreshCapsuleEdgeAfterDrag(now);
                 if (Math.Abs(now.Left - _preDragRect.Left) > 0.5 || Math.Abs(now.Top - _preDragRect.Top) > 0.5)
                 {
-                    _controller.PushFenceMoveUndo(this, _preDragRect, now);
+                    // 撤销记录统一用“展开态矩形”，这样折叠着被拖走也能正确撤销
+                    Rect oldExpanded = _preDragCollapsed
+                        ? ComputeExpandedRect(_preDragRect, _config.Width, _config.Height, _preDragEdge)
+                        : _preDragRect;
+                    Rect newExpanded = _config.Collapsed
+                        ? ComputeExpandedRect(now, _config.Width, _config.Height, _config.CollapseEdge)
+                        : now;
+                    _controller.PushFenceMoveUndo(this, oldExpanded, newExpanded);
                     _controller.ClearActiveLayout();
                 }
+                UpdateCollapseGlyph();
             }
             else if (msg == NativeMethods.WM_MOVING)
             {
@@ -463,7 +499,8 @@ namespace DeskGrid
             _rootBorder.MouseRightButtonDown += OnHeaderRightClick;
 
             Grid rootRows = new Grid();
-            rootRows.RowDefinitions.Add(new RowDefinition { Height = new GridLength(44) });
+            _normalRoot = rootRows;
+            rootRows.RowDefinitions.Add(new RowDefinition { Height = new GridLength(CapsuleSize) });
             rootRows.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
             // 标题栏
@@ -668,7 +705,95 @@ namespace DeskGrid
             _dropOverlay.Child = _dropText;
             _layoutGrid.Children.Add(_dropOverlay);
 
+            // 贴在屏幕左右两侧折叠时显示的竖向胶囊
+            _vertCapsuleRoot = BuildVerticalCapsule();
+
             BuildHeaderMenu();
+        }
+
+        /// <summary>竖向胶囊（贴左/右侧折叠时显示）：顶部色条 + 竖排标题 + 数量 + 底部展开按钮。</summary>
+        private Grid BuildVerticalCapsule()
+        {
+            Grid g = new Grid();
+            g.Cursor = Cursors.SizeAll;
+            g.MouseLeftButtonDown += OnHeaderMouseLeftDown;
+            g.MouseRightButtonDown += OnHeaderRightClick;
+            g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            g.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            _vertAccentPill = new Border();
+            _vertAccentPill.Width = 18;
+            _vertAccentPill.Height = 4;
+            _vertAccentPill.CornerRadius = new CornerRadius(2);
+            _vertAccentPill.HorizontalAlignment = HorizontalAlignment.Center;
+            _vertAccentPill.Margin = new Thickness(0, 14, 0, 0);
+            Grid.SetRow(_vertAccentPill, 0);
+            g.Children.Add(_vertAccentPill);
+
+            StackPanel mid = new StackPanel();
+            mid.VerticalAlignment = VerticalAlignment.Center;
+            mid.HorizontalAlignment = HorizontalAlignment.Center;
+
+            _vertTitleText = new TextBlock();
+            _vertTitleText.Text = _config.Title;
+            _vertTitleText.FontSize = 13.5;
+            _vertTitleText.FontWeight = FontWeights.SemiBold;
+            _vertTitleText.TextAlignment = TextAlignment.Center;
+            _vertTitleText.TextWrapping = TextWrapping.Wrap;
+            _vertTitleText.Width = 20;
+            _vertTitleText.HorizontalAlignment = HorizontalAlignment.Center;
+            mid.Children.Add(_vertTitleText);
+
+            _vertCountBadge = new Border();
+            _vertCountBadge.CornerRadius = new CornerRadius(7);
+            _vertCountBadge.Padding = new Thickness(5, 1, 5, 1);
+            _vertCountBadge.Margin = new Thickness(0, 10, 0, 0);
+            _vertCountBadge.HorizontalAlignment = HorizontalAlignment.Center;
+            _vertCountText = new TextBlock();
+            _vertCountText.FontSize = 10.5;
+            _vertCountText.Text = _config.Items.Count.ToString();
+            _vertCountBadge.Child = _vertCountText;
+            mid.Children.Add(_vertCountBadge);
+            Grid.SetRow(mid, 1);
+            g.Children.Add(mid);
+
+            _vertExpandBtn = new Button();
+            _vertExpandBtn.Width = 30;
+            _vertExpandBtn.Height = 30;
+            _vertExpandBtn.Margin = new Thickness(0, 0, 0, 9);
+            _vertExpandBtn.HorizontalAlignment = HorizontalAlignment.Center;
+            _vertExpandBtn.VerticalAlignment = VerticalAlignment.Bottom;
+            _vertExpandBtn.Background = Brushes.Transparent;
+            _vertExpandBtn.BorderThickness = new Thickness(0);
+            _vertExpandBtn.Foreground = new SolidColorBrush(InkColor(225));
+            _vertExpandBtn.ToolTip = "展开分区（也可以双击）";
+            _vertExpandBtn.Cursor = Cursors.Hand;
+            _vertExpandBtn.Focusable = false;
+            System.Windows.Shapes.Path vp = new System.Windows.Shapes.Path();
+            vp.Data = Glyphs.Get("expand");
+            vp.Width = 16;
+            vp.Height = 16;
+            vp.Stretch = Stretch.Uniform;
+            vp.HorizontalAlignment = HorizontalAlignment.Center;
+            vp.VerticalAlignment = VerticalAlignment.Center;
+            vp.SnapsToDevicePixels = true;
+            vp.Stroke = new SolidColorBrush(InkColor(225));
+            vp.StrokeThickness = 1.6;
+            vp.StrokeStartLineCap = PenLineCap.Round;
+            vp.StrokeEndLineCap = PenLineCap.Round;
+            vp.StrokeLineJoin = PenLineJoin.Round;
+            vp.Tag = "expand";
+            vp.RenderTransformOrigin = new System.Windows.Point(0.5, 0.5);
+            _vertExpandGlyph = vp;
+            _vertExpandBtn.Content = vp;
+            _vertExpandBtn.Template = CreateHeaderButtonTemplate();
+            _vertExpandBtn.Click += delegate(object s, RoutedEventArgs e) { ToggleCollapse(); };
+            _vertExpandBtn.MouseRightButtonDown += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; };
+            Grid.SetRow(_vertExpandBtn, 2);
+            g.Children.Add(_vertExpandBtn);
+
+            return g;
         }
 
         private Button MakeHeaderButton(string glyphKey, string tooltip)
@@ -742,8 +867,156 @@ namespace DeskGrid
 
         private void UpdateCollapseGlyph()
         {
-            if (_collapseGlyph == null) return;
-            _collapseGlyph.Data = Glyphs.Get(_config.Collapsed ? "expand" : "collapse");
+            int edge;
+            if (_config.Collapsed) edge = _config.CollapseEdge;
+            else if (_collapseAnimating) edge = _config.CollapseEdge;
+            else edge = DetectCollapseEdge(new Rect(Left, Top, Width, Height));
+
+            // 统一用「∨」做底图再旋转：0° 朝下、90° 朝左、-90° 朝右、180° 朝上。
+            // 折叠态箭头指向展开方向；展开态箭头指向收起方向（与展开方向相反）。
+            double angle;
+            if (_config.Collapsed)
+            {
+                if (edge == 1) angle = 180;
+                else if (edge == 2) angle = -90;
+                else if (edge == 3) angle = 90;
+                else angle = 0;
+            }
+            else
+            {
+                if (edge == 1) angle = 0;
+                else if (edge == 2) angle = 90;
+                else if (edge == 3) angle = -90;
+                else angle = 180;
+            }
+            if (_collapseGlyph != null)
+            {
+                _collapseGlyph.Data = Glyphs.Get("expand");
+                _collapseGlyph.RenderTransformOrigin = new System.Windows.Point(0.5, 0.5);
+                _collapseGlyph.RenderTransform = new RotateTransform(angle);
+            }
+            if (_vertExpandGlyph != null)
+            {
+                // 竖向胶囊：贴左侧 → 向右展开；贴右侧 → 向左展开
+                double va = (_config.CollapseEdge == 2) ? -90 : 90;
+                _vertExpandGlyph.RenderTransform = new RotateTransform(va);
+            }
+        }
+
+        // ---------------- 贴边折叠方向（底部向上展开 / 左右两侧竖起来侧向展开） ----------------
+
+        internal static bool IsVerticalEdge(int edge)
+        {
+            return edge == 2 || edge == 3;
+        }
+
+        /// <summary>当前是否处于「竖向胶囊」折叠态。</summary>
+        public bool IsCollapsedVertical
+        {
+            get { return _config.Collapsed && IsVerticalEdge(_config.CollapseEdge); }
+        }
+
+        /// <summary>当前展开态（或折叠态对应的展开）几何矩形，供布局方案/撤销使用。</summary>
+        public Rect GetExpandedRect()
+        {
+            if (!_config.Collapsed) return new Rect(Left, Top, Width, Height);
+            return ComputeExpandedRect(new Rect(Left, Top, Width, Height), _config.Width, _config.Height, _config.CollapseEdge);
+        }
+
+        private Rect GetWorkAreaDipFor(Rect dipRect)
+        {
+            try
+            {
+                double sx, sy;
+                GetDpiScale(out sx, out sy);
+                NativeMethods.RECT rc;
+                rc.Left = (int)Math.Round(dipRect.Left * sx);
+                rc.Top = (int)Math.Round(dipRect.Top * sy);
+                rc.Right = (int)Math.Round(dipRect.Right * sx);
+                rc.Bottom = (int)Math.Round(dipRect.Bottom * sy);
+                return GetWorkAreaDip(rc, sx, sy);
+            }
+            catch { }
+            return SystemParameters.WorkArea;
+        }
+
+        /// <summary>展开矩形贴住哪条边：0 默认/顶部；1 底边（向上展开）；2 左边（竖向）；3 右边（竖向）。</summary>
+        private int DetectCollapseEdge(Rect expanded)
+        {
+            Rect wa = GetWorkAreaDipFor(expanded);
+            double tol = DockTolerance;
+            bool l = Math.Abs(expanded.Left - wa.Left) <= tol;
+            bool r = Math.Abs(expanded.Right - wa.Right) <= tol;
+            bool b = Math.Abs(expanded.Bottom - wa.Bottom) <= tol;
+            bool t = Math.Abs(expanded.Top - wa.Top) <= tol;
+            if ((l || r) && !(l && r)) return r ? 3 : 2;
+            if (b && !t) return 1;
+            return 0;
+        }
+
+        /// <summary>由展开矩形 + 贴边方式计算折叠后的胶囊矩形（贴边的那一侧保持不动）。</summary>
+        private Rect ComputeCapsuleRect(Rect expanded, int edge)
+        {
+            double cs = CapsuleSize;
+            if (IsVerticalEdge(edge))
+                return new Rect(edge == 3 ? expanded.Right - cs : expanded.Left, expanded.Top, cs, expanded.Height);
+            if (edge == 1)
+                return new Rect(expanded.Left, expanded.Bottom - cs, expanded.Width, cs);
+            return new Rect(expanded.Left, expanded.Top, expanded.Width, cs);
+        }
+
+        /// <summary>由当前胶囊矩形 + 展开尺寸 + 折叠方向计算展开后的矩形（从贴着的那一侧向外展开）。</summary>
+        private Rect ComputeExpandedRect(Rect capsule, double expandedW, double expandedH, int edge)
+        {
+            double nw = Math.Max(230, expandedW);
+            double nh = Math.Max(160, expandedH);
+            Rect wa = GetWorkAreaDipFor(capsule);
+            double tol = DockTolerance;
+            double nl = capsule.Left, nt = capsule.Top;
+            if (IsVerticalEdge(edge))
+            {
+                if (edge == 3 && Math.Abs(capsule.Right - wa.Right) <= tol) nl = wa.Right - nw;
+                else if (edge == 2 && Math.Abs(capsule.Left - wa.Left) <= tol) nl = wa.Left;
+            }
+            else if (edge == 1 && Math.Abs(capsule.Bottom - wa.Bottom) <= tol)
+            {
+                nt = capsule.Bottom - nh;
+            }
+            nl = Math.Max(wa.Left, Math.Min(nl, wa.Right - nw));
+            nt = Math.Max(wa.Top, Math.Min(nt, wa.Bottom - nh));
+            return new Rect(nl, nt, nw, nh);
+        }
+
+        /// <summary>胶囊被拖动结束后，根据落点重新判断贴哪条边。</summary>
+        private void RefreshCapsuleEdgeAfterDrag(Rect capsule)
+        {
+            Rect wa = GetWorkAreaDipFor(capsule);
+            double tol = DockTolerance;
+            int edge = _config.CollapseEdge;
+            if (IsVerticalEdge(edge))
+            {
+                if (Math.Abs(capsule.Right - wa.Right) <= tol) edge = 3;
+                else if (Math.Abs(capsule.Left - wa.Left) <= tol) edge = 2;
+            }
+            else
+            {
+                edge = (Math.Abs(capsule.Bottom - wa.Bottom) <= tol) ? 1 : 0;
+            }
+            _config.CollapseEdge = edge;
+            UpdateCollapseGlyph();
+            _controller.ScheduleSave();
+        }
+
+        /// <summary>直接落位（停掉残留动画后设置窗口矩形）。</summary>
+        private void ApplyRectLocal(Rect r)
+        {
+            bool vertical = _config.Collapsed && IsVerticalEdge(_config.CollapseEdge);
+            MinWidth = vertical ? CapsuleSize : 230;
+            MinHeight = CapsuleSize;
+            Left = r.Left;
+            Top = r.Top;
+            Width = r.Width;
+            Height = r.Height;
         }
 
         private void OnScrollChanged(object sender, ScrollChangedEventArgs e)
@@ -1182,6 +1455,7 @@ namespace DeskGrid
             bool light = _controller.IsLightTheme;
             Color accentColor = accent.Color;
             _accentBar.Background = accent;
+            if (_vertAccentPill != null) _vertAccentPill.Background = accent;
             UiFx.TweenBrush(_rootBorder, Border.BackgroundProperty, GetPanelColor(), 180);
             UiFx.TweenBrush(_rootBorder, Border.BorderBrushProperty,
                 Color.FromArgb(light ? (byte)150 : (byte)120, accentColor.R, accentColor.G, accentColor.B), 180);
@@ -1199,6 +1473,17 @@ namespace DeskGrid
             UiFx.TweenBrush(_countBadge, Border.BackgroundProperty,
                 light ? Color.FromArgb(22, 20, 30, 48) : Color.FromArgb(30, 255, 255, 255), 180);
             UiFx.TweenBrush(_countText, TextBlock.ForegroundProperty, InkColor(170), 180);
+            if (_vertTitleText != null)
+            {
+                _vertTitleText.Text = _config.Title;
+                UiFx.TweenBrush(_vertTitleText, TextBlock.ForegroundProperty, InkColor(248), 180);
+                UiFx.TweenBrush(_vertCountBadge, Border.BackgroundProperty,
+                    light ? Color.FromArgb(22, 20, 30, 48) : Color.FromArgb(30, 255, 255, 255), 180);
+                UiFx.TweenBrush(_vertCountText, TextBlock.ForegroundProperty, InkColor(185), 180);
+                UiFx.TweenBrush(_vertExpandGlyph, System.Windows.Shapes.Shape.StrokeProperty, InkColor(225), 180);
+                UiFx.TweenBrush(_vertExpandBtn, Control.ForegroundProperty, InkColor(225), 180);
+                _vertExpandBtn.Template = CreateHeaderButtonTemplate();
+            }
             UiFx.TweenBrush(_emptyHint, TextBlock.ForegroundProperty, InkColor(150), 180);
             UiFx.TweenBrush(_grip, System.Windows.Shapes.Shape.FillProperty, InkColor(110), 180);
             UiFx.TweenBrush(_dropText, TextBlock.ForegroundProperty, InkColor(250), 180);
@@ -1241,6 +1526,7 @@ namespace DeskGrid
             _lockBadge.Visibility = _controller.IsLocked ? Visibility.Visible : Visibility.Collapsed;
             _gripArea.Visibility = (_config.Collapsed || _controller.IsLocked) ? Visibility.Collapsed : Visibility.Visible;
             _headerBorder.Cursor = _controller.IsLocked ? Cursors.Arrow : Cursors.SizeAll;
+            if (_vertCapsuleRoot != null) _vertCapsuleRoot.Cursor = _controller.IsLocked ? Cursors.Arrow : Cursors.SizeAll;
             Topmost = _config.Topmost;
             ApplyBackdropEffect();
             UpdateScrollFades();
@@ -1249,22 +1535,57 @@ namespace DeskGrid
         public void SyncCollapsedState()
         {
             _suppressSave = true;
+            UiFx.StopAnimation(this, HeightProperty);
+            UiFx.StopAnimation(this, WidthProperty);
+            UiFx.StopAnimation(this, LeftProperty);
+            UiFx.StopAnimation(this, TopProperty);
+            bool vertical = _config.Collapsed && IsVerticalEdge(_config.CollapseEdge);
+            ApplyCollapseVisual(_config.Collapsed, vertical);
             if (_config.Collapsed)
             {
-                _bodyGrid.Visibility = Visibility.Collapsed;
-                Height = 44;
+                MinWidth = vertical ? CapsuleSize : 230;
+                if (vertical)
+                {
+                    Width = CapsuleSize;
+                    Height = Math.Max(160, _config.Height);
+                }
+                else
+                {
+                    Width = Math.Max(230, _config.Width);
+                    Height = CapsuleSize;
+                }
             }
             else
             {
-                _bodyGrid.Visibility = Visibility.Visible;
+                MinWidth = 230;
+                Width = Math.Max(230, _config.Width);
                 Height = Math.Max(160, _config.Height);
+                _config.CollapseEdge = 0;
             }
-            // 折叠/展开动画（FillBehavior=HoldEnd）结束后必须清掉 Height 上的动画，
-            // 否则 Height 会一直被动画终值锁定，之后拖右下角手柄只能改宽、改不了高
-            UiFx.StopAnimation(this, HeightProperty);
+            // 记录当前实际窗口位置（折叠时就是胶囊在屏幕上的位置）
+            _config.Left = Left;
+            _config.Top = Top;
             UpdateCollapseGlyph();
             _suppressSave = false;
             RefreshTheme();
+        }
+
+        /// <summary>切换「普通布局」与「竖向胶囊」视觉，并控制内容区显隐。</summary>
+        private void ApplyCollapseVisual(bool collapsed, bool vertical)
+        {
+            if (collapsed && vertical)
+            {
+                _bodyGrid.Visibility = Visibility.Collapsed;
+                if (_rootBorder.Child != _vertCapsuleRoot) _rootBorder.Child = _vertCapsuleRoot;
+                _vertTitleText.Text = _config.Title;
+                _vertCountText.Text = _config.Items.Count.ToString();
+                _vertCapsuleRoot.ToolTip = "双击展开「" + _config.Title + "」（也可点底部箭头）";
+            }
+            else
+            {
+                if (_rootBorder.Child != _normalRoot) _rootBorder.Child = _normalRoot;
+                _bodyGrid.Visibility = collapsed ? Visibility.Collapsed : Visibility.Visible;
+            }
         }
 
         public void ApplyLayoutSlot(FenceLayout slot)
@@ -1280,51 +1601,95 @@ namespace DeskGrid
                 _config.Collapsed = slot.Collapsed;
                 _config.Width = Math.Max(230, slot.Width);
                 _config.Height = Math.Max(160, slot.Height);
-                _config.Left = slot.Left;
-                _config.Top = slot.Top;
-                Width = _config.Width;
-                Left = slot.Left;
-                Top = slot.Top;
+                Rect expanded = new Rect(slot.Left, slot.Top, _config.Width, _config.Height);
+                Rect win;
+                if (slot.Collapsed)
+                {
+                    _config.CollapseEdge = DetectCollapseEdge(expanded);
+                    win = ComputeCapsuleRect(expanded, _config.CollapseEdge);
+                }
+                else
+                {
+                    _config.CollapseEdge = 0;
+                    win = expanded;
+                }
+                ApplyRectLocal(win);
+                _config.Left = win.Left;
+                _config.Top = win.Top;
             }
             finally
             {
                 _suppressSave = false;
             }
             SyncCollapsedState();
-            _config.Left = slot.Left;
-            _config.Top = slot.Top;
-            _config.Width = Math.Max(230, slot.Width);
-            _config.Height = Math.Max(160, slot.Height);
-            _config.Collapsed = slot.Collapsed;
         }
 
         public void ToggleCollapse()
         {
             if (_collapseAnimating) return;
             bool collapse = !_config.Collapsed;
+            Rect cur = new Rect(Left, Top, Width, Height);
+            Rect target;
+            int edge;
+            if (collapse)
+            {
+                // 展开态 → 胶囊：根据当前贴边情况决定收成横条（贴底向上展开）还是竖条（贴左右侧向展开）
+                edge = DetectCollapseEdge(cur);
+                target = ComputeCapsuleRect(cur, edge);
+            }
+            else
+            {
+                // 胶囊 → 展开：沿贴着的那一侧向外展开
+                edge = _config.CollapseEdge;
+                target = ComputeExpandedRect(cur, _config.Width, _config.Height, edge);
+            }
             _config.Collapsed = collapse;
+            _config.CollapseEdge = edge;
             UpdateCollapseGlyph();
+            if (collapse) _ignoreMouseClickUntil = DateTime.MinValue;
+            else _ignoreMouseClickUntil = DateTime.UtcNow.AddMilliseconds(350);
             if (UiFx.AnimationsEnabled && IsVisible && IsLoaded)
             {
                 _collapseAnimating = true;
                 _suppressSave = true;
-                if (!collapse) _bodyGrid.Visibility = Visibility.Visible;
-                double target = collapse ? 44 : Math.Max(160, _config.Height);
-                UiFx.AnimateDouble(this, HeightProperty, target, 170, delegate
+                if (!collapse)
+                {
+                    // 展开：先切回普通布局，窗口向外撑开时直接露出内容
+                    ApplyCollapseVisual(false, false);
+                    _bodyGrid.Visibility = Visibility.Visible;
+                }
+                else if (IsVerticalEdge(edge))
+                {
+                    // 竖向折叠动画要缩到 44 宽，先把最小宽度放开
+                    MinWidth = CapsuleSize;
+                }
+                Rect t = target;
+                UiFx.AnimateDouble(this, LeftProperty, t.Left, 170, null);
+                UiFx.AnimateDouble(this, TopProperty, t.Top, 170, null);
+                UiFx.AnimateDouble(this, WidthProperty, t.Width, 170, null);
+                UiFx.AnimateDouble(this, HeightProperty, t.Height, 170, delegate
                 {
                     _collapseAnimating = false;
-                    _suppressSave = false;
+                    _suppressSave = true;
+                    // 停掉动画再落终值，避免 FillBehavior=HoldEnd 把 Width/Height/Left/Top 锁死
+                    UiFx.StopAnimation(this, LeftProperty);
+                    UiFx.StopAnimation(this, TopProperty);
+                    UiFx.StopAnimation(this, WidthProperty);
+                    UiFx.StopAnimation(this, HeightProperty);
+                    ApplyRectLocal(t);
                     SyncCollapsedState();
+                    _controller.ScheduleSave();
                 });
             }
             else
             {
+                ApplyRectLocal(target);
                 SyncCollapsedState();
+                _controller.ScheduleSave();
             }
-            _controller.ScheduleSave();
         }
 
-        /// <summary>布局切换时把分区平滑移动/缩放到目标位置，结束后落位并回调。</summary>
+        /// <summary>布局切换时把分区平滑移动/缩放到目标位置，结束后落位并回调。slot 里始终是展开态的几何尺寸。</summary>
         public void ApplyLayoutSlotAnimated(FenceLayout slot, EventHandler completed)
         {
             if (slot == null)
@@ -1338,20 +1703,45 @@ namespace DeskGrid
                 if (completed != null) completed(null, EventArgs.Empty);
                 return;
             }
-            _suppressSave = true;
-            _config.Width = Math.Max(230, slot.Width);
-            _config.Height = Math.Max(160, slot.Height);
-            _config.Left = slot.Left;
-            _config.Top = slot.Top;
-            if (!slot.Collapsed) _bodyGrid.Visibility = Visibility.Visible;
-            double targetH = slot.Collapsed ? 44 : Math.Max(160, slot.Height);
-            UiFx.AnimateDouble(this, LeftProperty, slot.Left, 210, null);
-            UiFx.AnimateDouble(this, TopProperty, slot.Top, 210, null);
-            UiFx.AnimateDouble(this, WidthProperty, Math.Max(230, slot.Width), 210, null);
-            UiFx.AnimateDouble(this, HeightProperty, targetH, 210, delegate
+            double ew = Math.Max(230, slot.Width), eh = Math.Max(160, slot.Height);
+            Rect expanded = new Rect(slot.Left, slot.Top, ew, eh);
+            int edge = 0;
+            Rect t;
+            if (slot.Collapsed)
             {
-                _suppressSave = false;
-                ApplyLayoutSlot(slot);
+                edge = DetectCollapseEdge(expanded);
+                t = ComputeCapsuleRect(expanded, edge);
+            }
+            else t = expanded;
+
+            _suppressSave = true;
+            _config.Collapsed = slot.Collapsed;
+            _config.CollapseEdge = edge;
+            _config.Width = ew;
+            _config.Height = eh;
+            _config.Left = t.Left;
+            _config.Top = t.Top;
+            if (!slot.Collapsed)
+            {
+                ApplyCollapseVisual(false, false);
+                _bodyGrid.Visibility = Visibility.Visible;
+            }
+            else if (IsVerticalEdge(edge))
+            {
+                MinWidth = CapsuleSize;
+            }
+            UiFx.AnimateDouble(this, LeftProperty, t.Left, 210, null);
+            UiFx.AnimateDouble(this, TopProperty, t.Top, 210, null);
+            UiFx.AnimateDouble(this, WidthProperty, t.Width, 210, null);
+            UiFx.AnimateDouble(this, HeightProperty, t.Height, 210, delegate
+            {
+                _suppressSave = true;
+                UiFx.StopAnimation(this, LeftProperty);
+                UiFx.StopAnimation(this, TopProperty);
+                UiFx.StopAnimation(this, WidthProperty);
+                UiFx.StopAnimation(this, HeightProperty);
+                ApplyRectLocal(t);
+                SyncCollapsedState();
                 if (completed != null) completed(null, EventArgs.Empty);
             });
         }
@@ -1369,6 +1759,8 @@ namespace DeskGrid
 
             int n = _config.Items.Count;
             _countText.Text = n.ToString();
+            if (_vertCountText != null) _vertCountText.Text = n.ToString();
+            if (_vertTitleText != null) _vertTitleText.Text = _config.Title;
             _emptyHint.Visibility = n == 0 ? Visibility.Visible : Visibility.Collapsed;
             _dropText.Text = "松开鼠标，放入「" + _config.Title + "」";
             _scrollViewer.Content = _config.Compact ? (UIElement)_compactPanel : (UIElement)_itemsPanel;
@@ -1529,6 +1921,8 @@ namespace DeskGrid
                 if (e.ClickCount >= 2)
                 {
                     _dragStart = null;
+                    // 刚展开分区时的连击不触发启动，避免双击胶囊按钮误开应用
+                    if (DateTime.UtcNow < _ignoreMouseClickUntil) { e.Handled = true; return; }
                     LaunchItem(current);
                 }
                 else
@@ -1893,6 +2287,8 @@ namespace DeskGrid
         {
             if (e.ClickCount == 2)
             {
+                // 刚展开的一瞬间（例如双击竖向胶囊的展开按钮），忽略紧随其后的第二次点击
+                if (DateTime.UtcNow < _ignoreMouseClickUntil) { e.Handled = true; return; }
                 ToggleCollapse();
                 e.Handled = true;
                 return;
@@ -1968,6 +2364,7 @@ namespace DeskGrid
                 _controller.ClearActiveLayout();
             }
             _controller.ScheduleSave();
+            UpdateCollapseGlyph();
             e.Handled = true;
         }
 

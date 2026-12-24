@@ -332,6 +332,7 @@ namespace DeskGrid
                 if (f.Height < 160) f.Height = 160;
                 f.IconSize = FenceConfig.NormalizeIconSize(f.IconSize);
                 if (f.ColorIndex < 0 || f.ColorIndex >= 6) f.ColorIndex = 0;
+                if (f.CollapseEdge < 0 || f.CollapseEdge > 3) f.CollapseEdge = 0;
             }
 
             List<LayoutPreset> cleanLayouts = new List<LayoutPreset>();

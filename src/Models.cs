@@ -47,6 +47,9 @@ namespace DeskGrid
         public double Height { get; set; }
         public int ColorIndex { get; set; }
         public bool Collapsed { get; set; }
+        // 折叠方向（贴边方式）：0 = 默认（顶部对齐，向下展开）；1 = 贴底边（向上展开）；
+        // 2 = 贴左边（竖向胶囊，向右展开）；3 = 贴右边（竖向胶囊，向左展开）
+        public int CollapseEdge { get; set; }
         public bool Topmost { get; set; }
         // 图标大小（DIP，连续可调：26 ~ 68，默认 40）；旧版配置里的 0/1/2（中/小/大预设）读取时会自动换算
         public double IconSize { get; set; }
@@ -84,6 +87,7 @@ namespace DeskGrid
             Top = 80;
             ColorIndex = 0;
             Collapsed = false;
+            CollapseEdge = 0;
             Topmost = false;
             IconSize = DefaultIconSize;
             Compact = false;

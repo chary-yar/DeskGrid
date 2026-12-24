@@ -231,8 +231,13 @@ namespace DeskGrid
             int index = 0;
             foreach (FenceConfig f in _config.Fences)
             {
+                // 折叠后是胶囊：贴右侧的竖向胶囊只有 44 宽、贴底的横向胶囊只有 44 高，
+                // 判断“是否跑出屏幕”要按胶囊的实际尺寸，不能用展开尺寸
+                bool vert = f.Collapsed && (f.CollapseEdge == 2 || f.CollapseEdge == 3);
+                double effW = f.Collapsed ? (vert ? FenceWindow.CapsuleSize : Math.Max(230, f.Width)) : Math.Max(230, f.Width);
+                double effH = f.Collapsed ? (vert ? Math.Max(160, f.Height) : FenceWindow.CapsuleSize) : Math.Max(160, f.Height);
                 bool outside = f.Left < vs.Left - 40 || f.Top < vs.Top - 10 ||
-                               f.Left > vs.Right - 60 || f.Top > vs.Bottom - 50;
+                               f.Left > vs.Right - Math.Min(60.0, effW) || f.Top > vs.Bottom - Math.Min(50.0, effH);
                 if (outside)
                 {
                     f.Left = wa.Left + 40 + (index % 5) * 32;
@@ -708,9 +713,12 @@ namespace DeskGrid
             foreach (FenceWindow w in _windows)
             {
                 if (w == exclude || !w.IsVisible) continue;
-                FenceConfig f = w.Config;
-                double h = f.Collapsed ? 44 : Math.Max(160, f.Height);
-                list.Add(new Rect(f.Left, f.Top, Math.Max(230, f.Width), h));
+                // 用窗口当前实际矩形（折叠时是胶囊的矩形）
+                double l = double.IsNaN(w.Left) ? w.Config.Left : w.Left;
+                double t = double.IsNaN(w.Top) ? w.Config.Top : w.Top;
+                double ww = double.IsNaN(w.Width) ? Math.Max(230, w.Config.Width) : w.Width;
+                double hh = double.IsNaN(w.Height) ? Math.Max(160, w.Config.Height) : w.Height;
+                list.Add(new Rect(l, t, ww, hh));
             }
             return list;
         }
@@ -925,10 +933,12 @@ namespace DeskGrid
                 FenceConfig f = w.Config;
                 FenceLayout slot = new FenceLayout();
                 slot.Id = f.Id;
-                slot.Left = double.IsNaN(w.Left) ? f.Left : w.Left;
-                slot.Top = double.IsNaN(w.Top) ? f.Top : w.Top;
-                slot.Width = Math.Max(230, double.IsNaN(w.Width) ? f.Width : w.Width);
-                slot.Height = Math.Max(160, f.Height);
+                // 布局里统一记录展开态的位置与尺寸（折叠时也能准确还原）
+                Rect er = w.GetExpandedRect();
+                slot.Left = double.IsNaN(er.Left) ? f.Left : er.Left;
+                slot.Top = double.IsNaN(er.Top) ? f.Top : er.Top;
+                slot.Width = Math.Max(230, double.IsNaN(er.Width) ? f.Width : er.Width);
+                slot.Height = Math.Max(160, er.Height);
                 slot.Collapsed = f.Collapsed;
                 preset.Fences.Add(slot);
             }
@@ -996,13 +1006,14 @@ namespace DeskGrid
             foreach (FenceWindow w in _windows)
             {
                 FenceConfig f = w.Config;
+                Rect er = w.GetExpandedRect();
                 slots.Add(new FenceLayout
                 {
                     Id = f.Id,
-                    Left = double.IsNaN(w.Left) ? f.Left : w.Left,
-                    Top = double.IsNaN(w.Top) ? f.Top : w.Top,
-                    Width = Math.Max(230, double.IsNaN(w.Width) ? f.Width : w.Width),
-                    Height = Math.Max(160, f.Height),
+                    Left = double.IsNaN(er.Left) ? f.Left : er.Left,
+                    Top = double.IsNaN(er.Top) ? f.Top : er.Top,
+                    Width = Math.Max(230, double.IsNaN(er.Width) ? f.Width : er.Width),
+                    Height = Math.Max(160, er.Height),
                     Collapsed = f.Collapsed
                 });
             }
@@ -1219,18 +1230,25 @@ namespace DeskGrid
             foreach (FenceWindow w in _windows)
             {
                 FenceConfig f = w.Config;
-                double ww = Math.Max(230, f.Width);
-                double hh = f.Collapsed ? 44 : Math.Max(160, f.Height);
+                bool vert = w.IsCollapsedVertical;
+                // 折叠时：竖向胶囊是 44 宽 × 展开高度；横向胶囊是 展开宽度 × 44 高
+                double ww = f.Collapsed ? (vert ? FenceWindow.CapsuleSize : Math.Max(230, f.Width)) : Math.Max(230, f.Width);
+                double hh = f.Collapsed ? (vert ? Math.Max(160, f.Height) : FenceWindow.CapsuleSize) : Math.Max(160, f.Height);
                 double nl = f.Left, nt = f.Top, nw = f.Width, nh = f.Height;
 
-                bool inView = nl + 90 > vs.Left && nl < vs.Right - 90 && nt >= vs.Top - 4 && nt < vs.Bottom - 40;
+                // 竖向胶囊只有 44 宽，判断“是否在可见范围内”的横向余量要按实际宽度收缩
+                double visX = Math.Min(90.0, ww);
+                bool inView = nl + visX > vs.Left + 1 && nl < vs.Right - visX + 1 && nt >= vs.Top - 4 && nt < vs.Bottom - 40;
                 if (!inView)
                 {
                     nl = wa.Left + 40 + (cascade % 6) * 34;
                     nt = wa.Top + 40 + (cascade % 6) * 34;
                     cascade++;
-                    if (nw > wa.Width - 40) nw = Math.Max(230, wa.Width - 40);
-                    if (!f.Collapsed && nh > wa.Height - 40) nh = Math.Max(160, wa.Height - 40);
+                    if (!f.Collapsed)
+                    {
+                        if (nw > wa.Width - 40) nw = Math.Max(230, wa.Width - 40);
+                        if (nh > wa.Height - 40) nh = Math.Max(160, wa.Height - 40);
+                    }
                 }
                 else
                 {
@@ -1238,19 +1256,27 @@ namespace DeskGrid
                     if (nt < vs.Top) nt = vs.Top;
                     if (nl + ww > vs.Right) nl = Math.Max(vs.Left, vs.Right - ww);
                     if (nt + hh > vs.Bottom) nt = Math.Max(vs.Top, vs.Bottom - hh);
-                    if (nw > vs.Width) nw = Math.Max(230, vs.Width - 40);
-                    if (nh > vs.Height - 44) nh = Math.Max(160, vs.Height - 64);
+                    if (!f.Collapsed)
+                    {
+                        if (nw > vs.Width) nw = Math.Max(230, vs.Width - 40);
+                        if (nh > vs.Height - 44) nh = Math.Max(160, vs.Height - 64);
+                    }
                 }
 
                 if (Math.Abs(nl - f.Left) > 0.5 || Math.Abs(nt - f.Top) > 0.5 ||
                     Math.Abs(nw - f.Width) > 0.5 || Math.Abs(nh - f.Height) > 0.5)
                 {
                     changed = true;
-                    f.Left = nl; f.Top = nt; f.Width = nw; f.Height = nh;
-                    w.Width = nw;
+                    f.Left = nl; f.Top = nt;
+                    if (!f.Collapsed) { f.Width = nw; f.Height = nh; }
                     w.Left = nl;
                     w.Top = nt;
-                    if (!f.Collapsed) w.SyncCollapsedState();
+                    if (!f.Collapsed)
+                    {
+                        w.Width = nw;
+                        w.Height = nh;
+                        w.SyncCollapsedState();
+                    }
                 }
             }
 
@@ -1542,6 +1568,7 @@ namespace DeskGrid
             {
                 FenceWindow win = _windows[i];
                 win.Config.Collapsed = false;
+                win.Config.CollapseEdge = 0;
                 win.Width = w;
                 win.Height = h;
                 win.Config.Width = w;
