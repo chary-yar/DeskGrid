@@ -312,7 +312,11 @@ namespace DeskGrid
                 else if (_controller.AllowFenceAboveApps) want = NativeMethods.HWND_TOP;
                 else want = NativeMethods.HWND_BOTTOM;
 
-                if (wp.hwndInsertAfter != want)
+                // 目标层级是“置顶”时，只有在当前还不是置顶窗时才需要强行改写；
+                // 否则 WPF 自身的普通定位消息（如输入法窗口的 z 序插入）会把分区重新提到置顶层最顶，
+                // 盖住刚刚弹出的右键菜单（菜单弹出层虽然也置顶，但会被压到分区下面）。
+                bool alreadyTopmost = (NativeMethods.GetWindowLong(hwnd, NativeMethods.GWL_EXSTYLE) & NativeMethods.WS_EX_TOPMOST) != 0;
+                if (wp.hwndInsertAfter != want && !(want == NativeMethods.HWND_TOPMOST && alreadyTopmost))
                 {
                     wp.hwndInsertAfter = want;
                     wp.flags &= ~NativeMethods.SWP_NOZORDER;
@@ -761,6 +765,7 @@ namespace DeskGrid
             _headerMenu.FontFamily = new FontFamily("Microsoft YaHei UI");
             _headerMenu.FontSize = 13;
             _headerMenu.Placement = PlacementMode.MousePoint;
+            UiFx.EnsureMenuOnTop(_headerMenu);
 
             MenuItem addItem = new MenuItem { Header = "添加应用 / 文件 / 快捷方式…" };
             addItem.Click += delegate(object s, RoutedEventArgs e) { AddFilesDialog(); };
@@ -1645,6 +1650,7 @@ namespace DeskGrid
             ContextMenu menu = new ContextMenu();
             menu.FontFamily = new FontFamily("Microsoft YaHei UI");
             menu.FontSize = 13;
+            UiFx.EnsureMenuOnTop(menu);
 
             string reason;
             bool valid = Storage.IsItemValid(item, out reason);

@@ -1,7 +1,9 @@
 using System;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Threading;
@@ -69,6 +71,54 @@ namespace DeskGrid
             {
                 if (target is UIElement) ((UIElement)target).BeginAnimation(prop, null);
                 else if (target is Animatable) ((Animatable)target).BeginAnimation(prop, null);
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// 让右键菜单及其子菜单的弹出窗口也处于置顶层（排在分区窗口之上）。
+        /// 分区在「桌面模式」或勾选「此分区总在最前」时是置顶窗口，而 WPF 菜单弹出层默认会排在它下面，
+        /// 导致右键菜单被分区窗口挡住一部分、点不到。挂在 Opened / SubmenuOpened 上把弹出层提到最顶。
+        /// </summary>
+        public static void EnsureMenuOnTop(ContextMenu menu)
+        {
+            if (menu == null) return;
+            menu.Opened += delegate
+            {
+                Dispatcher d = menu.Dispatcher;
+                d.BeginInvoke(new Action(delegate { PopupToTop(menu, 0); }), DispatcherPriority.Input);
+                menu.AddHandler(MenuItem.SubmenuOpenedEvent, new RoutedEventHandler(delegate(object s, RoutedEventArgs e)
+                {
+                    MenuItem mi = (s as MenuItem) ?? (e.OriginalSource as MenuItem);
+                    if (mi == null) return;
+                    d.BeginInvoke(new Action(delegate
+                    {
+                        Popup popup = null;
+                        try { if (mi.Template != null) popup = mi.Template.FindName("PART_Popup", mi) as Popup; }
+                        catch { }
+                        if (popup != null && popup.Child != null) PopupToTop(popup.Child, 0);
+                    }), DispatcherPriority.Input);
+                }), true);
+            };
+        }
+
+        private static void PopupToTop(Visual visual, int attempt)
+        {
+            if (visual == null) return;
+            try
+            {
+                HwndSource src = PresentationSource.FromVisual(visual) as HwndSource;
+                if (src != null && src.Handle != IntPtr.Zero)
+                {
+                    NativeMethods.SetWindowPos(src.Handle, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
+                        NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+                    return;
+                }
+                // 弹出层刚创建时偶尔还拿不到 HwndSource，退后一点再试几次
+                if (attempt < 4 && visual.Dispatcher != null)
+                {
+                    visual.Dispatcher.BeginInvoke(new Action(delegate { PopupToTop(visual, attempt + 1); }), DispatcherPriority.Loaded);
+                }
             }
             catch { }
         }
