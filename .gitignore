@@ -1,0 +1,13 @@
+# 编译输出
+桌面格子/
+*.exe
+*.log
+
+# 打包与截图
+*.zip
+*.jpg
+*.png
+
+# 系统文件
+Thumbs.db
+desktop.ini
